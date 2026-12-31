@@ -483,6 +483,18 @@ if(APPLE)
     target_link_options(buffer-bounds-test PRIVATE -Wl,-export_dynamic)
 endif()
 
+# Read across buffer arenas that cannot be merged without sparse binding.
+add_executable(buffer-arenas-test EXCLUDE_FROM_ALL ../tests/test_buffer_arenas.cpp ../tests/test_gpu_runtime_stubs.cpp)
+target_include_directories(buffer-arenas-test PRIVATE shim shadps4 third_party/gcn/include)
+target_compile_options(buffer-arenas-test PRIVATE -UNDEBUG -fPIC)
+set_source_files_properties(../tests/test_buffer_arenas.cpp PROPERTIES
+    COMPILE_OPTIONS "-fvisibility=hidden;-fvisibility-inlines-hidden")
+target_link_libraries(buffer-arenas-test PRIVATE gow3gpu)
+if(APPLE)
+    target_compile_options(buffer-arenas-test PRIVATE -include ${CMAKE_CURRENT_SOURCE_DIR}/shim/gow3_arm64_compat.h)
+    target_link_options(buffer-arenas-test PRIVATE -Wl,-export_dynamic)
+endif()
+
 add_executable(irq-concurrency-test EXCLUDE_FROM_ALL ../tests/test_irq_concurrency.cpp ../tests/test_gpu_runtime_stubs.cpp)
 add_executable(register-delta-test EXCLUDE_FROM_ALL ../tests/test_register_delta.cpp ../tests/test_gpu_runtime_stubs.cpp)
 target_include_directories(register-delta-test PRIVATE shim shadps4 third_party/gcn/include)

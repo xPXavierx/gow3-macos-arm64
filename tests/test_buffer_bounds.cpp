@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Execute the same guard emitted for guest buffers on the actual Vulkan device.
-#if defined(__APPLE__) && defined(__aarch64__)
-#include "gow3_arm64_compat.h"
-#endif
 #include <array>
 #include <cassert>
 #include <cstdio>
@@ -18,38 +15,6 @@
 #include "video_core/texture_cache/texture_cache.h"
 #include "video_core/page_manager.h"
 #include "video_core/buffer_cache/buffer_cache.h"
-#include "video_core/renderer_vulkan/vk_rasterizer.h"
-#include <memory>
-#include <new>
-
-// Page tracking asks the rasterizer whether a range is mapped. That lookup only needs these two
-// members, so the test builds them alone instead of a full rasterizer (which needs a guest).
-template <auto Ranges, auto Mutex>
-struct RasterizerMembers {
-    friend void ConstructMappedRanges(Vulkan::Rasterizer* rasterizer) {
-        std::construct_at(&(rasterizer->*Ranges));
-        std::construct_at(&(rasterizer->*Mutex));
-    }
-};
-void ConstructMappedRanges(Vulkan::Rasterizer* rasterizer);
-template struct RasterizerMembers<&Vulkan::Rasterizer::mapped_ranges,
-                                  &Vulkan::Rasterizer::mapped_ranges_mutex>;
-static Vulkan::Rasterizer* MappedRangesOnlyRasterizer() {
-    alignas(Vulkan::Rasterizer) static std::byte storage[sizeof(Vulkan::Rasterizer)];
-    static auto* rasterizer = [] {
-        auto* result = reinterpret_cast<Vulkan::Rasterizer*>(storage);
-        ConstructMappedRanges(result);
-        return result;
-    }();
-    return rasterizer;
-}
-
-static u32 WordDerivedFromAddress(u64 address) { return u32(address>>2)*2654435761u; }
-extern "C" __attribute__((used,visibility("default"))) void runtime_memory_gpu_protect(uintptr_t, uint64_t, int, int) {}
-extern "C" __attribute__((used,visibility("default"))) void runtime_memory_read_backing(uintptr_t address, void* data, uint64_t size) {
-    assert(address%4==0 && size%4==0);
-    for(u64 i=0;i<size/4;++i) static_cast<u32*>(data)[i]=WordDerivedFromAddress(address+i*4);
-}
 
 namespace VideoCore {
 struct BufferCacheTestAccess {
@@ -61,7 +26,7 @@ struct BufferCacheTestAccess {
     }
 };
 struct CacheFixture {
-    PageManager tracker{MappedRangesOnlyRasterizer()};
+    PageManager tracker{nullptr};
     BufferCache cache;
     TextureCache textures;
     CacheFixture(Vulkan::Instance& instance, Vulkan::Scheduler& scheduler, Vulkan::Runtime& runtime)
@@ -92,63 +57,6 @@ static void TestOrdinaryArena(Vulkan::Instance& instance, Vulkan::Scheduler& sch
     const auto* addresses=reinterpret_cast<const u64*>(readback.mapped_data.data()+size);
     for(u64 i=0;i<3;++i) assert(addresses[i]==arena->BufferDeviceAddress()+arena->Offset(address)+i*65536);
     std::puts("PASS: non-sparse arena fill/readback and GPU address-table entries; repeated range retains its buffer");
-}
-static void TestReadAcrossAllocatedArenas(Vulkan::Instance& instance, Vulkan::Scheduler& scheduler) {
-    if(instance.IsSparseBufferSupported()) return;
-    Vulkan::Runtime runtime(instance,scheduler);
-    CacheFixture fixture(instance,scheduler,runtime);
-    auto& cache=fixture.cache;
-    constexpr VAddr boundary=0x80B8000000ull;
-    static_assert(boundary%(128<<20)==0);
-    constexpr u32 half=65536, size=2*half;
-    constexpr u32 marker=0x5AFE1234;
-    Buffer readback(instance,0,size,MemoryType::HostCached);
-    const auto check=[&](bool left_from_gpu) {
-        const auto [buffer,offset]=cache.ObtainBuffer(boundary-half,size,false);
-        const vk::BufferCopy copy{offset,0,size};
-        runtime.CopyBuffer(buffer,&readback,std::span{&copy,1});
-        runtime.FlushBarriers();
-        scheduler.Finish();
-        readback.Invalidate(0,size);
-        const auto* words=reinterpret_cast<const u32*>(readback.mapped_data.data());
-        for(u32 i=0;i<size/4;++i)
-            assert(words[i]==(left_from_gpu && i<half/4 ? marker : WordDerivedFromAddress(boundary-half+i*4)));
-    };
-    const auto left=cache.ObtainBuffer(boundary-0x100000,half,false);
-    check(false);
-    const auto right=cache.ObtainBuffer(boundary+0x100000,half,false);
-    assert(left.first!=right.first);
-    check(false);
-    const auto written=cache.ObtainBuffer(boundary-half,half,true);
-    assert(written.first==left.first);
-    runtime.FillBuffer(written.first,written.second,half,marker);
-    check(true);
-    assert(cache.ObtainBuffer(boundary-0x100000,half,false)==left);
-    std::puts("PASS: reads straddling non-sparse arenas return CPU and GPU-written data");
-}
-static void TestResidencyAcrossAllocatedArenas(Vulkan::Instance& instance, Vulkan::Scheduler& scheduler) {
-    if(instance.IsSparseBufferSupported()) return;
-    Vulkan::Runtime runtime(instance,scheduler);
-    CacheFixture fixture(instance,scheduler,runtime);
-    auto& cache=fixture.cache;
-    constexpr VAddr boundary=0x80B8000000ull;
-    constexpr u32 block=65536;
-    assert(cache.GetSparsePageShift()==16);
-    (void)cache.ObtainBuffer(boundary-0x100000,block,false);
-    cache.MakeRangeResident(boundary-block,2*block);
-    Buffer readback(instance,0,16,MemoryType::HostCached);
-    const vk::BufferCopy table{((boundary-block)>>16)*8,0,16};
-    runtime.CopyBuffer(cache.GetBdaPageTableBuffer(),&readback,std::span{&table,1});
-    runtime.FlushBarriers();
-    scheduler.Finish();
-    readback.Invalidate(0,16);
-    const auto* addresses=reinterpret_cast<const u64*>(readback.mapped_data.data());
-    const auto [left,left_offset]=cache.ObtainBuffer(boundary-block,block,false);
-    const auto [right,right_offset]=cache.ObtainBuffer(boundary,block,false);
-    assert(left!=right);
-    assert(addresses[0]==left->BufferDeviceAddress()+left_offset);
-    assert(addresses[1]==right->BufferDeviceAddress()+right_offset);
-    std::puts("PASS: residency across non-sparse arenas publishes GPU addresses on both sides");
 }
 } // namespace VideoCore
 
@@ -287,7 +195,5 @@ int main(int argc, char** argv) {
     assert(run(true));
     vmaDestroyBuffer(instance.GetAllocator(),buffer,allocation);
     VideoCore::TestOrdinaryArena(instance,scheduler);
-    VideoCore::TestReadAcrossAllocatedArenas(instance,scheduler);
-    VideoCore::TestResidencyAcrossAllocatedArenas(instance,scheduler);
     std::puts("PASS: MoltenVK buffer bounds: in-range and out-of-range loads, stores, atomics, vector/constant index overflow, nonzero descriptor offsets, scalar constant loads, mixed-width aliases, null u32 buffer");
 }
