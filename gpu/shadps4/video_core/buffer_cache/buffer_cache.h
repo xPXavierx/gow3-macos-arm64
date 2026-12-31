@@ -95,6 +95,9 @@ public:
                                                              bool is_written,
                                                              bool is_texel_buffer = false);
 
+    /// Caches a region in its arenas and publishes its addresses for direct memory access.
+    void MakeRangeResident(VAddr device_addr, u32 size);
+
     /// Attempts to obtain a buffer without modifying the cache contents.
     [[nodiscard]] std::pair<const Buffer*, u64> ObtainBufferForImage(VAddr device_addr, u32 size);
 
@@ -129,6 +132,7 @@ private:
 
     const Buffer* GetArena(u64 first_block, u64 last_block);
 
+    void ForEachArenaPage(VAddr device_addr, u32 size, auto&& func) const;
     [[nodiscard]] bool NeedsOverlappingArena(VAddr device_addr, u64 size) const;
     [[nodiscard]] bool IsBackedByImage(VAddr device_addr, u32 size);
 

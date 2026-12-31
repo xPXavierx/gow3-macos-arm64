@@ -126,6 +126,30 @@ static void TestReadAcrossAllocatedArenas(Vulkan::Instance& instance, Vulkan::Sc
     assert(cache.ObtainBuffer(boundary-0x100000,half,false)==left);
     std::puts("PASS: reads straddling non-sparse arenas return CPU and GPU-written data");
 }
+static void TestResidencyAcrossAllocatedArenas(Vulkan::Instance& instance, Vulkan::Scheduler& scheduler) {
+    if(instance.IsSparseBufferSupported()) return;
+    Vulkan::Runtime runtime(instance,scheduler);
+    CacheFixture fixture(instance,scheduler,runtime);
+    auto& cache=fixture.cache;
+    constexpr VAddr boundary=0x80B8000000ull;
+    constexpr u32 block=65536;
+    assert(cache.GetSparsePageShift()==16);
+    (void)cache.ObtainBuffer(boundary-0x100000,block,false);
+    cache.MakeRangeResident(boundary-block,2*block);
+    Buffer readback(instance,0,16,MemoryType::HostCached);
+    const vk::BufferCopy table{((boundary-block)>>16)*8,0,16};
+    runtime.CopyBuffer(cache.GetBdaPageTableBuffer(),&readback,std::span{&table,1});
+    runtime.FlushBarriers();
+    scheduler.Finish();
+    readback.Invalidate(0,16);
+    const auto* addresses=reinterpret_cast<const u64*>(readback.mapped_data.data());
+    const auto [left,left_offset]=cache.ObtainBuffer(boundary-block,block,false);
+    const auto [right,right_offset]=cache.ObtainBuffer(boundary,block,false);
+    assert(left!=right);
+    assert(addresses[0]==left->BufferDeviceAddress()+left_offset);
+    assert(addresses[1]==right->BufferDeviceAddress()+right_offset);
+    std::puts("PASS: residency across non-sparse arenas publishes GPU addresses on both sides");
+}
 } // namespace VideoCore
 
 int main(int argc, char** argv) {
@@ -264,5 +288,6 @@ int main(int argc, char** argv) {
     vmaDestroyBuffer(instance.GetAllocator(),buffer,allocation);
     VideoCore::TestOrdinaryArena(instance,scheduler);
     VideoCore::TestReadAcrossAllocatedArenas(instance,scheduler);
+    VideoCore::TestResidencyAcrossAllocatedArenas(instance,scheduler);
     std::puts("PASS: MoltenVK buffer bounds: in-range and out-of-range loads, stores, atomics, vector/constant index overflow, nonzero descriptor offsets, scalar constant loads, mixed-width aliases, null u32 buffer");
 }

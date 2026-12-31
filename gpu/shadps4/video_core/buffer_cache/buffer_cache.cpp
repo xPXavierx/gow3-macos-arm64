@@ -364,6 +364,26 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferForImage(VAddr device_add
     return CopyGuestRangeToStaging(device_addr, size, instance.StorageMinAlignment());
 }
 
+void BufferCache::MakeRangeResident(VAddr device_addr, u32 size) {
+    if (!NeedsOverlappingArena(device_addr, size)) {
+        (void)ObtainBuffer(device_addr, size, false);
+        return;
+    }
+    ForEachArenaPage(device_addr, size, [this](VAddr start, u32 piece) {
+        (void)ObtainBuffer(start, piece, false);
+    });
+}
+
+void BufferCache::ForEachArenaPage(VAddr device_addr, u32 size, auto&& func) const {
+    const VAddr end = device_addr + size;
+    for (VAddr start = device_addr; start < end;) {
+        const VAddr page_end = Common::AlignDown(start, arena_page_size) + arena_page_size;
+        const u32 piece = static_cast<u32>(std::min(end, page_end) - start);
+        func(start, piece);
+        start += piece;
+    }
+}
+
 bool BufferCache::NeedsOverlappingArena(VAddr device_addr, u64 size) const {
     if (instance.IsSparseBufferSupported() || size == 0) {
         return false;
@@ -402,15 +422,11 @@ std::pair<const Buffer*, u64> BufferCache::CopyRangeAcrossArenas(VAddr device_ad
 std::pair<const Buffer*, u64> BufferCache::GatherFromArenas(VAddr device_addr, u32 size,
                                                             u64 alignment) {
     const auto gathered = staging_pool.Request(size, MemoryType::DeviceLocal, alignment);
-    const VAddr end = device_addr + size;
-    for (VAddr start = device_addr; start < end;) {
-        const VAddr page_end = Common::AlignDown(start, arena_page_size) + arena_page_size;
-        const u32 piece = static_cast<u32>(std::min(end, page_end) - start);
+    ForEachArenaPage(device_addr, size, [&](VAddr start, u32 piece) {
         const auto [source, source_offset] = ObtainBuffer(start, piece, false);
         const vk::BufferCopy copy{source_offset, gathered.offset + (start - device_addr), piece};
         runtime.CopyBuffer(source, gathered.buffer, std::span{&copy, 1});
-        start += piece;
-    }
+    });
     return {gathered.buffer, gathered.offset};
 }
 
