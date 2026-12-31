@@ -332,6 +332,11 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         stream_buffer.Commit();
         return {&stream_buffer, offset};
     }
+    // Non-sparse arenas cannot be merged, so reads fall back to a copy.
+    if (!is_written && NeedsOverlappingArena(device_addr, size) &&
+        !(is_texel_buffer && IsBackedByImage(device_addr, size))) {
+        return CopyRangeAcrossArenas(device_addr, size);
+    }
     const u64 first_block = device_addr >> block_shift;
     const u64 last_block = (device_addr + size - 1) >> block_shift;
     const auto* arena = GetArena(first_block, last_block);
@@ -356,8 +361,79 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferForImage(VAddr device_add
     if (IsRegionGpuModified(device_addr, size)) {
         return ObtainBuffer(device_addr, size, false);
     }
-    const auto staging = staging_pool.Request(size, VideoCore::MemoryType::HostUncached,
-                                              instance.StorageMinAlignment());
+    return CopyGuestRangeToStaging(device_addr, size, instance.StorageMinAlignment());
+}
+
+void BufferCache::MakeRangeResident(VAddr device_addr, u32 size) {
+    if (!NeedsOverlappingArena(device_addr, size)) {
+        (void)ObtainBuffer(device_addr, size, false);
+        return;
+    }
+    ForEachArenaPage(device_addr, size, [this](VAddr start, u32 piece) {
+        (void)ObtainBuffer(start, piece, false);
+    });
+}
+
+void BufferCache::ForEachArenaPage(VAddr device_addr, u32 size, auto&& func) const {
+    const VAddr end = device_addr + size;
+    for (VAddr start = device_addr; start < end;) {
+        const VAddr page_end = Common::AlignDown(start, arena_page_size) + arena_page_size;
+        const u32 piece = static_cast<u32>(std::min(end, page_end) - start);
+        func(start, piece);
+        start += piece;
+    }
+}
+
+bool BufferCache::NeedsOverlappingArena(VAddr device_addr, u64 size) const {
+    if (instance.IsSparseBufferSupported() || size == 0) {
+        return false;
+    }
+    const u64 first_page = device_addr >> arena_page_bits;
+    const u64 last_page = (device_addr + size - 1) >> arena_page_bits;
+    if (first_page == last_page) {
+        return false;
+    }
+    const Buffer* first = address_space[first_page];
+    if (first && first->IsInBounds(device_addr, size)) {
+        return false;
+    }
+    for (u64 page = first_page; page <= last_page; ++page) {
+        if (address_space[page]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool BufferCache::IsBackedByImage(VAddr device_addr, u32 size) {
+    return texture_cache.IsMeta(device_addr) ||
+           texture_cache.FindImageFromRange(device_addr, size);
+}
+
+std::pair<const Buffer*, u64> BufferCache::CopyRangeAcrossArenas(VAddr device_addr, u32 size) {
+    const u64 alignment =
+        std::max<u64>(instance.StorageMinAlignment(), instance.UniformMinAlignment());
+    if (IsRegionGpuModified(device_addr, size)) {
+        return GatherFromArenas(device_addr, size, alignment);
+    }
+    return CopyGuestRangeToStaging(device_addr, size, alignment);
+}
+
+std::pair<const Buffer*, u64> BufferCache::GatherFromArenas(VAddr device_addr, u32 size,
+                                                            u64 alignment) {
+    const auto gathered = staging_pool.Request(size, MemoryType::DeviceLocal, alignment);
+    ForEachArenaPage(device_addr, size, [&](VAddr start, u32 piece) {
+        const auto [source, source_offset] = ObtainBuffer(start, piece, false);
+        const vk::BufferCopy copy{source_offset, gathered.offset + (start - device_addr), piece};
+        runtime.CopyBuffer(source, gathered.buffer, std::span{&copy, 1});
+    });
+    return {gathered.buffer, gathered.offset};
+}
+
+std::pair<const Buffer*, u64> BufferCache::CopyGuestRangeToStaging(VAddr device_addr, u32 size,
+                                                                   u64 alignment) {
+    const auto staging =
+        staging_pool.Request(size, VideoCore::MemoryType::HostUncached, alignment);
     if (!Gow3Toggle::Disabled(Gow3Toggle::DeferredUploads)) {
         // gow3: texture data is copied on the copy threads (streaming: 100+ MB per frame);
         // the upload reads the staging only after submission, which waits for the copies.

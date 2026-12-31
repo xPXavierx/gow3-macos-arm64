@@ -488,7 +488,7 @@ python3 packaging/macos/native/build_graphics_deps.py \
 cmake -S gpu -B out/gpu-arm64 -G Ninja \
   -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_BUILD_TYPE=RelWithDebInfo -DGOW3_LTO=OFF \
   -DCMAKE_PREFIX_PATH="$PWD/out/aot-deps/install;/opt/homebrew"
-cmake --build out/gpu-arm64 --target gow3gpu srt-arm64-test buffer-bounds-test barycentric-test null-storage-test texture-detile-test irq-concurrency-test perf-overlay-test macos-host-stats-test --parallel 6
+cmake --build out/gpu-arm64 --target gow3gpu srt-arm64-test buffer-bounds-test buffer-arenas-test barycentric-test null-storage-test texture-detile-test irq-concurrency-test perf-overlay-test macos-host-stats-test --parallel 6
 
 cmake -S packaging/macos/native -B out/macos-native -G Ninja \
   -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_C_COMPILER=/usr/bin/clang \
