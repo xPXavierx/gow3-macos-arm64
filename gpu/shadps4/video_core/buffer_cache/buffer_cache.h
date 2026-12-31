@@ -129,14 +129,13 @@ private:
 
     const Buffer* GetArena(u64 first_block, u64 last_block);
 
-    /// Non-sparse only: true when the range needs an arena overlapping one that already exists.
-    [[nodiscard]] bool StraddlesArenas(VAddr device_addr, u64 size) const;
+    [[nodiscard]] bool NeedsOverlappingArena(VAddr device_addr, u64 size) const;
+    [[nodiscard]] bool IsBackedByImage(VAddr device_addr, u32 size);
 
-    /// Non-sparse only: read-only copy of a range that no single arena can hold.
-    std::pair<const Buffer*, u64> SnapshotStraddlingRange(VAddr device_addr, u32 size);
-
-    /// Copies guest memory into a staging allocation, bypassing the arenas.
-    std::pair<const Buffer*, u64> UploadGuestRange(VAddr device_addr, u32 size, u64 alignment);
+    std::pair<const Buffer*, u64> CopyRangeAcrossArenas(VAddr device_addr, u32 size);
+    std::pair<const Buffer*, u64> GatherFromArenas(VAddr device_addr, u32 size, u64 alignment);
+    std::pair<const Buffer*, u64> CopyGuestRangeToStaging(VAddr device_addr, u32 size,
+                                                          u64 alignment);
 
     void UpdateArenaAddresses(const Buffer* arena, u64 start, u64 end);
     void EnsureResident(const Buffer* arena, u64 first_block, u64 last_block);

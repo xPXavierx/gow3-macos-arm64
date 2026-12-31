@@ -44,12 +44,11 @@ static Vulkan::Rasterizer* MappedRangesOnlyRasterizer() {
     return rasterizer;
 }
 
-// Synthetic guest memory: every dword holds a value derived from its own address.
-static u32 GuestWord(u64 address) { return u32(address>>2)*2654435761u; }
+static u32 WordDerivedFromAddress(u64 address) { return u32(address>>2)*2654435761u; }
 extern "C" __attribute__((used,visibility("default"))) void runtime_memory_gpu_protect(uintptr_t, uint64_t, int, int) {}
 extern "C" __attribute__((used,visibility("default"))) void runtime_memory_read_backing(uintptr_t address, void* data, uint64_t size) {
     assert(address%4==0 && size%4==0);
-    for(u64 i=0;i<size/4;++i) static_cast<u32*>(data)[i]=GuestWord(address+i*4);
+    for(u64 i=0;i<size/4;++i) static_cast<u32*>(data)[i]=WordDerivedFromAddress(address+i*4);
 }
 
 namespace VideoCore {
@@ -94,13 +93,13 @@ static void TestOrdinaryArena(Vulkan::Instance& instance, Vulkan::Scheduler& sch
     for(u64 i=0;i<3;++i) assert(addresses[i]==arena->BufferDeviceAddress()+arena->Offset(address)+i*65536);
     std::puts("PASS: non-sparse arena fill/readback and GPU address-table entries; repeated range retains its buffer");
 }
-// A mesh crossing a 128 MiB arena page whose neighbour already has its own arena.
-static void TestStraddlingRead(Vulkan::Instance& instance, Vulkan::Scheduler& scheduler) {
+static void TestReadAcrossAllocatedArenas(Vulkan::Instance& instance, Vulkan::Scheduler& scheduler) {
     if(instance.IsSparseBufferSupported()) return;
     Vulkan::Runtime runtime(instance,scheduler);
     CacheFixture fixture(instance,scheduler,runtime);
     auto& cache=fixture.cache;
     constexpr VAddr boundary=0x80B8000000ull;
+    static_assert(boundary%(128<<20)==0);
     constexpr u32 half=65536, size=2*half;
     constexpr u32 marker=0x5AFE1234;
     Buffer readback(instance,0,size,MemoryType::HostCached);
@@ -113,7 +112,7 @@ static void TestStraddlingRead(Vulkan::Instance& instance, Vulkan::Scheduler& sc
         readback.Invalidate(0,size);
         const auto* words=reinterpret_cast<const u32*>(readback.mapped_data.data());
         for(u32 i=0;i<size/4;++i)
-            assert(words[i]==(left_from_gpu && i<half/4 ? marker : GuestWord(boundary-half+i*4)));
+            assert(words[i]==(left_from_gpu && i<half/4 ? marker : WordDerivedFromAddress(boundary-half+i*4)));
     };
     const auto left=cache.ObtainBuffer(boundary-0x100000,half,false);
     check(false);
@@ -264,6 +263,6 @@ int main(int argc, char** argv) {
     assert(run(true));
     vmaDestroyBuffer(instance.GetAllocator(),buffer,allocation);
     VideoCore::TestOrdinaryArena(instance,scheduler);
-    VideoCore::TestStraddlingRead(instance,scheduler);
+    VideoCore::TestReadAcrossAllocatedArenas(instance,scheduler);
     std::puts("PASS: MoltenVK buffer bounds: in-range and out-of-range loads, stores, atomics, vector/constant index overflow, nonzero descriptor offsets, scalar constant loads, mixed-width aliases, null u32 buffer");
 }

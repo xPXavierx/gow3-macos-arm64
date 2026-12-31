@@ -332,12 +332,10 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         stream_buffer.Commit();
         return {&stream_buffer, offset};
     }
-    // Without sparse binding arenas cannot be merged. A read may use a private copy instead;
-    // writes, and texel buffers backed by an image, still need the real arena.
-    if (!is_written && StraddlesArenas(device_addr, size) &&
-        (!is_texel_buffer || (!texture_cache.IsMeta(device_addr) &&
-                              !texture_cache.FindImageFromRange(device_addr, size)))) {
-        return SnapshotStraddlingRange(device_addr, size);
+    // Non-sparse arenas cannot be merged, so reads fall back to a copy.
+    if (!is_written && NeedsOverlappingArena(device_addr, size) &&
+        !(is_texel_buffer && IsBackedByImage(device_addr, size))) {
+        return CopyRangeAcrossArenas(device_addr, size);
     }
     const u64 first_block = device_addr >> block_shift;
     const u64 last_block = (device_addr + size - 1) >> block_shift;
@@ -363,10 +361,10 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBufferForImage(VAddr device_add
     if (IsRegionGpuModified(device_addr, size)) {
         return ObtainBuffer(device_addr, size, false);
     }
-    return UploadGuestRange(device_addr, size, instance.StorageMinAlignment());
+    return CopyGuestRangeToStaging(device_addr, size, instance.StorageMinAlignment());
 }
 
-bool BufferCache::StraddlesArenas(VAddr device_addr, u64 size) const {
+bool BufferCache::NeedsOverlappingArena(VAddr device_addr, u64 size) const {
     if (instance.IsSparseBufferSupported() || size == 0) {
         return false;
     }
@@ -387,28 +385,37 @@ bool BufferCache::StraddlesArenas(VAddr device_addr, u64 size) const {
     return false;
 }
 
-std::pair<const Buffer*, u64> BufferCache::SnapshotStraddlingRange(VAddr device_addr, u32 size) {
+bool BufferCache::IsBackedByImage(VAddr device_addr, u32 size) {
+    return texture_cache.IsMeta(device_addr) ||
+           texture_cache.FindImageFromRange(device_addr, size);
+}
+
+std::pair<const Buffer*, u64> BufferCache::CopyRangeAcrossArenas(VAddr device_addr, u32 size) {
     const u64 alignment =
         std::max<u64>(instance.StorageMinAlignment(), instance.UniformMinAlignment());
-    if (!IsRegionGpuModified(device_addr, size)) {
-        return UploadGuestRange(device_addr, size, alignment);
+    if (IsRegionGpuModified(device_addr, size)) {
+        return GatherFromArenas(device_addr, size, alignment);
     }
-    // Part of the range only exists on the GPU: gather it from each arena page.
-    const auto snapshot = staging_pool.Request(size, MemoryType::DeviceLocal, alignment);
+    return CopyGuestRangeToStaging(device_addr, size, alignment);
+}
+
+std::pair<const Buffer*, u64> BufferCache::GatherFromArenas(VAddr device_addr, u32 size,
+                                                            u64 alignment) {
+    const auto gathered = staging_pool.Request(size, MemoryType::DeviceLocal, alignment);
     const VAddr end = device_addr + size;
     for (VAddr start = device_addr; start < end;) {
         const VAddr page_end = Common::AlignDown(start, arena_page_size) + arena_page_size;
         const u32 piece = static_cast<u32>(std::min(end, page_end) - start);
         const auto [source, source_offset] = ObtainBuffer(start, piece, false);
-        const vk::BufferCopy copy{source_offset, snapshot.offset + (start - device_addr), piece};
-        runtime.CopyBuffer(source, snapshot.buffer, std::span{&copy, 1});
+        const vk::BufferCopy copy{source_offset, gathered.offset + (start - device_addr), piece};
+        runtime.CopyBuffer(source, gathered.buffer, std::span{&copy, 1});
         start += piece;
     }
-    return {snapshot.buffer, snapshot.offset};
+    return {gathered.buffer, gathered.offset};
 }
 
-std::pair<const Buffer*, u64> BufferCache::UploadGuestRange(VAddr device_addr, u32 size,
-                                                            u64 alignment) {
+std::pair<const Buffer*, u64> BufferCache::CopyGuestRangeToStaging(VAddr device_addr, u32 size,
+                                                                   u64 alignment) {
     const auto staging =
         staging_pool.Request(size, VideoCore::MemoryType::HostUncached, alignment);
     if (!Gow3Toggle::Disabled(Gow3Toggle::DeferredUploads)) {
